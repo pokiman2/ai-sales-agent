@@ -1,15 +1,15 @@
 import json, os, sqlite3, time, uuid, collections
 from datetime import datetime, timedelta, timezone
-from anthropic import Anthropic
+import urllib.request
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from rules import CATALOG, opted_out, quote, safe_prices
 
-MODEL = os.getenv("CHAT_MODEL", "claude-sonnet-5-5")
-FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "claude-haiku-5-5")
+MODEL = os.getenv("CHAT_MODEL", "gemini-3.8-flash")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.5-flash-lite")
 ADMIN = os.getenv("ADMIN_TOKEN")
-client = Anthropic(timeout=30, max_retries=1)
+API = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 app = FastAPI()
 
 def db():
@@ -24,7 +24,7 @@ def db():
 def now(): return datetime.now(timezone.utc)
 
 def tool(name, desc, props):
-    return {"name": name, "description": desc, "input_schema": {"type": "object", "properties": props, "required": list(props)}}
+    return {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": list(props)}}
 S = {"type": "string"}
 TOOLS = [
   tool("get_quote", "Get an authorised price", {"course": S, "discount_pct": {"type": "number"}}),
@@ -57,38 +57,47 @@ def run_tool(c, lead, name, a, quoted):
         c.execute("UPDATE leads SET status='escalated', followup_at=NULL, profile=json_set(profile,'$.escalation',?) WHERE id=?", (a["reason"], lead))
     return {"ok": True}
 
-def llm(c, **kw):
+def llm(c, system, contents):
+    body = json.dumps({"systemInstruction": {"parts": [{"text": system}]}, "contents": contents,
+                       "tools": [{"functionDeclarations": TOOLS}]}).encode()
     for model in (MODEL, FALLBACK_MODEL):
         t = time.time()
         try:
-            r = client.messages.create(model=model, max_tokens=4000, **kw)
-            c.execute("INSERT INTO calls VALUES(?,?,?,?,1)", (model, time.time()-t, r.usage.input_tokens, r.usage.output_tokens))
-            return r
-        except Exception:
+            req = urllib.request.Request(API.format(model), body,
+                  {"Content-Type": "application/json", "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+            with urllib.request.urlopen(req, timeout=30) as res: r = json.load(res)
+            content = r["candidates"][0]["content"]; content["parts"]
+            u = r.get("usageMetadata", {})
+            c.execute("INSERT INTO calls VALUES(?,?,?,?,1)", (model, time.time()-t, u.get("promptTokenCount", 0), u.get("candidatesTokenCount", 0)))
+            return content
+        except Exception as e:
+            print("model failed:", model, e, getattr(e, "read", lambda: b"")()[:300])
             c.execute("INSERT INTO calls VALUES(?,?,0,0,0)", (model, time.time()-t))
     raise RuntimeError("all models failed")
 
 def agent(c, lead, instruction=None):
     row = c.execute("SELECT * FROM leads WHERE id=?", (lead,)).fetchone()
     hist = c.execute("SELECT role,text FROM messages WHERE lead=? ORDER BY rowid DESC LIMIT 30", (lead,)).fetchall()[::-1]
-    msgs = [{"role": m["role"], "content": m["text"]} for m in hist]
-    if instruction: msgs.append({"role": "user", "content": instruction})
+    msgs = [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["text"]}]} for m in hist]
+    if instruction: msgs.append({"role": "user", "parts": [{"text": instruction}]})
     system = SYSTEM.format(catalog=json.dumps(CATALOG), profile=row["profile"])
     quoted = set()
     for _ in range(5):
-        r = llm(c, system=system, tools=TOOLS, messages=msgs)
-        if r.stop_reason != "tool_use":
-            text = "".join(b.text for b in r.content if b.type == "text")
+        content = llm(c, system, msgs)
+        calls = [p["functionCall"] for p in content["parts"] if "functionCall" in p]
+        if not calls:
+            text = "".join(p.get("text", "") for p in content["parts"] if not p.get("thought"))
             if text and safe_prices(text, quoted): return text
             break
-        msgs.append({"role": "assistant", "content": r.content})
+        msgs.append(content)
         results = []
-        for b in r.content:
-            if b.type == "tool_use":
-                try: out = run_tool(c, lead, b.name, b.input, quoted)
-                except Exception as e: out = {"error": str(e)}
-                results.append({"type": "tool_result", "tool_use_id": b.id, "content": json.dumps(out)})
-        msgs.append({"role": "user", "content": results})
+        for f in calls:
+            try: out = run_tool(c, lead, f["name"], f.get("args", {}), quoted)
+            except Exception as e: out = {"error": str(e)}
+            reply = {"name": f["name"], "response": out}
+            if "id" in f: reply["id"] = f["id"]
+            results.append({"functionResponse": reply})
+        msgs.append({"role": "user", "parts": results})
     raise RuntimeError("no safe reply")
 
 def save(c, lead, role, text):
