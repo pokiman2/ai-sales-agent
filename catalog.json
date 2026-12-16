@@ -1,0 +1,5 @@
+{"business":"CodeLift (fictional coding bootcamp, synthetic data)","max_discount_pct":10,
+"courses":{
+"fullstack":{"name":"Full-Stack Development","price":60000,"weeks":24,"for":"beginners and career switchers","schedule":"weekday evenings"},
+"data":{"name":"Data Analytics","price":45000,"weeks":16,"for":"graduates and working professionals","schedule":"weekends"}},
+"policies":{"placement":"Placement support, no job guarantee","refund":"Full refund within 7 days of batch start","emi":"No EMI information available; escalate"}}
