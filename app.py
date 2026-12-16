@@ -159,7 +159,7 @@ def report(x_token: str = Header("")):
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return """<meta name=viewport content="width=device-width"><h3>CodeLift AI assistant</h3>
+    return """<meta name=viewport content="width=device-width"><h3>Pokiman AI Cred Resolve AI Agent</h3>
 <label><input type=checkbox id=k> You may follow up with me</label><div id=log></div>
 <input id=t placeholder="Type a message"><button onclick=go()>Send</button>
 <script>let id;const add=s=>{const p=document.createElement('p');p.textContent=s;log.append(p)};
